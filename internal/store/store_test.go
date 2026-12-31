@@ -133,6 +133,54 @@ func TestSchemaBootstrapIdempotent(t *testing.T) {
 	}
 }
 
+// The janitor rollup's EmbeddedChunksSince runs every JANITOR_INTERVAL; it
+// must be served by ix_chunks_embedded_at, never a full chunks seq scan
+// (prod: ~3GB heap read per pass dominated shared-disk I/O).
+func TestEmbeddedChunksSinceUsesIndex(t *testing.T) {
+	db := mustDB(t, testDBImage)
+	ctx := context.Background()
+	if !indexExists(t, db, "ix_chunks_embedded_at") {
+		t.Fatal("bootstrap must create ix_chunks_embedded_at")
+	}
+	if n, err := db.EmbeddedChunksSince(ctx, time.Now().Add(-time.Minute), time.Now()); err != nil || n != 0 {
+		t.Fatalf("EmbeddedChunksSince on empty table: n=%d err=%v", n, err)
+	}
+	// an empty table makes the planner prefer a seq scan regardless, so
+	// pin the decision: the index must be USABLE for the exact predicate.
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := tx.Query(ctx, `EXPLAIN SELECT count(*) FROM chunks
+		WHERE embedded_at IS NOT NULL AND embedded_at >= $1 AND embedded_at < $2`,
+		time.Now().Add(-time.Minute), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(line + "\n")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.String(), "ix_chunks_embedded_at") {
+		t.Fatalf("rollup count must use ix_chunks_embedded_at, plan:\n%s", plan.String())
+	}
+	// second bootstrap against an already-indexed DB stays a no-op
+	if err := db.BootstrapSchema(ctx); err != nil {
+		t.Fatalf("bootstrap with existing ix_chunks_embedded_at: %v", err)
+	}
+}
+
 func TestClaimShardAtomicity(t *testing.T) {
 	db := mustDB(t, testDBImage)
 	ctx := context.Background()

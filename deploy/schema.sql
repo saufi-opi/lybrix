@@ -133,6 +133,26 @@ BEGIN
     END IF;
 END $$;
 
+-- Partial btree for the janitor rollup's EmbeddedChunksSince window count
+-- (runs every JANITOR_INTERVAL). Without it that count is a full parallel
+-- seq scan of the chunks heap (~3GB on prod) every pass — the dominant
+-- disk-read load on the shared host. Same pg_indexes probe as bm25 above so
+-- a boot against an already-indexed DB never queues the SHARE lock (R-36).
+-- Existing large DBs should get it out-of-band first with
+--   CREATE INDEX CONCURRENTLY ix_chunks_embedded_at ON chunks (embedded_at)
+--     WHERE embedded_at IS NOT NULL;
+-- (CONCURRENTLY cannot run inside this multi-statement bootstrap exec).
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_indexes
+        WHERE schemaname = 'public' AND indexname = 'ix_chunks_embedded_at'
+    ) THEN
+        CREATE INDEX ix_chunks_embedded_at ON chunks (embedded_at)
+            WHERE embedded_at IS NOT NULL;
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS events (
     id BIGSERIAL PRIMARY KEY,
     doc_id UUID,
